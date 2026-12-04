@@ -1,30 +1,32 @@
-# Undervisited Radar — Roblox Breakout Forecaster
+# Undervisited Radar
 
-[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/adzinsyariif/undervisited-radar-roblox/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/adzinsyariif/undervisited-radar-roblox/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/c/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/adzinsyariif/undervisited-radar-roblox/rank.svg)](https://make.fun/c/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/adzinsyariif/undervisited-radar-roblox/reward.svg)](https://make.fun/c/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Entry for the make.fun bounty **Undervisited Radar: Rank the Next Roblox
-Breakout**. The program reads one snapshot of game records from
-`/input/<id>.in` and writes a ranked list of at most 10 eligible game ids
-(under 25,000 total visits) predicted to pass 100,000 visits within the next
-30 days to `/output/<id>.out`.
+A forecaster for the make.fun bounty "Undervisited Radar: Rank the Next Roblox
+Breakout". It reads one snapshot of game records (`/input/<id>.in`) and writes a
+ranked shortlist (`/output/<id>.out`) of the games under 25,000 visits most
+likely to pass 100,000 visits within the following 30 days.
 
 ## Approach
 
-- Per-game features from the 14 daily visit counts (recent level, log-linear
-  growth with shrinkage, drawdown from peak, spike shape, consistency), plus
-  favorites rate and session length as staying-power signals, and an
-  exponential 30-day projection.
-- A ridge regression on log(next-30-days visits), fitted offline on the 12
-  public practice snapshots, converted to a breakout probability against each
-  game's remaining headroom to 100,000 visits.
-- Platform drift (median week-over-week change among established games)
-  identifies the kind of week: viral weeks blend in a logistic breakout model;
-  weeks drifting down hard enough are answered with an empty list.
-- Games whose peak is days old with a deep drawdown, or whose recent trend is
-  falling, are demoted — in the practice data those shapes never break out.
+- **Platform drift** (median log growth of established games) identifies the
+  kind of week: deeply negative drift means a no-breakout week, answered with
+  an empty list; strongly positive drift means a viral week, answered with a
+  full list of ten.
+- **Two fitted models**, trained offline on the 12 public practice snapshots:
+  a ridge regression on log(next-30-day visits) converted to a breakout
+  probability against each game's headroom to 100k, blended 50/50 with a
+  logistic regression on the breakout label. Hyperparameters (blend, list
+  threshold, per-week list caps) were chosen by leave-one-snapshot-out
+  validation.
+- **Features** cover level, momentum, log-slopes, peak/drawdown shape, spike
+  share, favorite rate, session length, age, headroom, drift, geometric
+  30-day growth projections, and interactions.
+- **Demotions** for shapes that almost never break out in practice: faded
+  spikes, falling recent trends, and single last-day spikes on flat histories.
 
-Pure Python standard library, deterministic, no network. Input and output
-directories can be overridden with `INPUT_DIR` / `OUTPUT_DIR` (defaults
-`/input` and `/output`).
+Standard library only (Python 3.13), deterministic, no network.
+`INPUT_DIR` / `OUTPUT_DIR` environment variables override the default
+`/input` and `/output` directories for local testing.
