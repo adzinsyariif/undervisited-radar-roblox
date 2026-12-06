@@ -1,163 +1,180 @@
 """Undervisited Radar: rank games under 25k visits likeliest to pass 100k in 30 days.
 
-Model: ridge regression on log(next-30-day visits) blended 50/50 with a logistic
-regression on the breakout label, both fitted offline on the 12 public practice
-snapshots (leave-one-snapshot-out used to pick the blend, threshold and caps).
-Features cover level, momentum, log-slopes, peak/drawdown shape, spike share,
-favorite rate, session length, age, headroom to 100k, platform drift (median log
-growth of established games), geometric 30-day growth projections, and a few
-interactions. Shapes that almost never break out in practice (faded spike,
-falling recent trend, single last-day spike) are demoted multiplicatively.
-Weeks whose platform drift is deeply negative are treated as no-breakout weeks
-and answered with an empty list unless a candidate is overwhelmingly likely.
+Model: gradient-boosted regression trees on log(next-30-day visits), fitted
+offline on the 12 public practice snapshots and shipped in weights.json,
+converted to a breakout probability with a normal CDF on the residual scale.
+Features cover recent visit levels (raw, trimmed, median, and
+regression-denoised), growth slopes with history-length shrinkage, growth
+consistency (R^2 of the log-linear fit), spike/drawdown shape, favorites rate
+and session length (staying-power proxies), age/newness, headroom to 100k,
+geometric 30-day projections, and the platform drift (median log growth of
+established games), which identifies the kind of week.
+
+The list length is chosen by expected DCG score, using a week-kind prior on
+the number of breakouts (from platform drift) blended with the model's
+expected breakout count. Weeks whose drift is deeply negative are treated as
+no-breakout weeks and answered with an empty list unless a candidate is
+overwhelmingly likely.
 
 Reads /input/<id>.in, writes /output/<id>.out as {"ranked": [...]}.
-INPUT_DIR / OUTPUT_DIR environment variables override the directories for
-local testing. Standard library only; deterministic.
+MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR (or INPUT_DIR / OUTPUT_DIR) environment
+variables override the directories, as the grader sets them.
+Standard library only; deterministic.
 """
 
 import json
 import math
 import os
-import statistics
 import sys
 
-# --- fitted coefficients (ridge on standardized features) ---
-MU = [4.712229, 4.624823, 4.727516, 1.081104, 0.179148, 0.123526, 5.462796, 0.677333, 0.640609, 0.205437, 0.464593, 0.052467, 13.89871, 0.867821, 8.060291, 3.572775, 7.995613, 11.446982, 11.931613, 0.087406, 0.601462, -0.003642, 0.941911, 0.012113, 0.142304, 0.022579, 0.165161, 5.790997, 0.015986, 0.434624, 4.388164, 0.151562, 0.243266, 0.960332, 10.007678, 8.643864, 9.481318, -1.439304, 0.204102]
-SD = [1.546112, 1.50224, 1.571009, 1.931331, 0.414739, 0.204319, 4.712191, 0.269529, 0.217632, 0.182625, 0.520005, 0.029847, 7.748136, 0.8429, 1.31499, 1.581743, 1.544612, 0.071477, 4.02776, 0.399649, 1.713925, 0.133482, 2.32695, 0.291402, 0.178069, 0.629896, 0.371326, 1.573843, 0.100175, 0.189707, 1.578901, 0.502278, 0.164138, 2.198283, 4.368877, 2.618525, 4.191439, 4.370219, 0.496597]
-W_RIDGE = [0.166843, 0.197925, 0.521336, -0.105979, 0.086275, -0.227527, -0.123553, 0.034989, 0.293303, -0.066182, -0.559824, 0.074771, 0.102432, -0.086962, -0.065828, -0.030848, 0.364217, 0.046855, -0.085576, -0.098521, -0.116361, 0.107053, -0.472513, 0.052632, 0.743187, -0.274412, 0.059103, 0.247894, -0.149085, 0.099133, -0.246438, 0.062987, 0.032745, 0.046026, 0.056197, 0.662105, -0.126006, 0.055413, 0.345197]
-YMEAN = 8.00946972607484
-SIGMA = 0.6421532464793639
-W_LOG = [0.183456, 0.184067, 0.258927, -0.060914, -0.086293, -0.201332, -0.063299, 0.376747, 0.254907, 0.0276, -0.156052, 0.121687, 0.174469, -0.069336, 0.13048, -0.20605, 0.176472, 0.14791, 0.00074, 0.017842, -0.073782, 0.413315, -0.05601, 0.24261, 0.291507, -0.263561, -0.050176, 0.177868, 0.19304, 0.274372, -0.181671, 0.140877, 0.245647, 0.032421, 0.016216, 0.365772, 0.009951, 0.013792, -0.077291]
-B_LOG = -4.701619209769646
-
-TAU = 0.15          # minimum blended probability to list a pick
-GATE = -0.115       # drift at/below this => no-breakout week (empty list)
-VIRAL = 0.12        # drift above this => viral week (always list 10)
-W_LOGISTIC = 0.5    # blend weight of the logistic model
+HERE = os.path.dirname(os.path.abspath(__file__))
+W = [1.0 / math.log2(i + 2) for i in range(10)]
+WSUM = [sum(W[:k]) for k in range(11)]
 
 
-def ols_slope(ys):
+def median(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    if n == 0:
+        return 0.0
+    return xs[n // 2] if n % 2 else 0.5 * (xs[n // 2 - 1] + xs[n // 2])
+
+
+def ols(ys):
+    """Slope and R^2 of the least-squares line through ys (x = 0..n-1)."""
     n = len(ys)
     if n < 2:
-        return 0.0
+        return 0.0, 0.0
     mx = (n - 1) / 2.0
     my = sum(ys) / n
     den = sum((i - mx) ** 2 for i in range(n))
     if den == 0:
-        return 0.0
-    return sum((i - mx) * (y - my) for i, y in enumerate(ys)) / den
+        return 0.0, 0.0
+    slope = sum((i - mx) * (y - my) for i, y in enumerate(ys)) / den
+    ss_tot = sum((y - my) ** 2 for y in ys)
+    ss_res = sum((y - (my + slope * (i - mx))) ** 2 for i, y in enumerate(ys))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    return slope, r2
 
 
 def drift_of(games):
-    """Platform drift: median log growth (last half vs first half) of established games."""
+    """Platform drift: median log growth (second half vs first half) of established games."""
     vals = []
     for g in games:
-        if g["visits"] >= 25000 and len(g["daily_visits"]) >= 14:
+        if g["visits"] >= 25000:
             d = g["daily_visits"]
-            a = sum(d[:7]) / 7.0
-            b = sum(d[7:]) / 7.0
-            if a > 0 and b > 0:
-                vals.append(math.log(b / a))
-    if not vals:
-        for g in games:
-            if g["visits"] >= 25000 and len(g["daily_visits"]) >= 4:
-                d = g["daily_visits"]
-                h = len(d) // 2
+            n = len(d)
+            if n >= 8:
+                h = n // 2
                 a = sum(d[:h]) / h
-                b = sum(d[h:]) / (len(d) - h)
+                b = sum(d[h:]) / (n - h)
                 if a > 0 and b > 0:
                     vals.append(math.log(b / a))
-    return statistics.median(vals) if vals else 0.0
+    return median(vals) if vals else 0.0
 
 
-def spike_flag(g):
-    """True when the last day alone is >5x the mean of the other nonzero days."""
-    d = g["daily_visits"]
-    nz = [x for x in d if x > 0]
-    if len(nz) < 4:
-        return False
-    last1 = d[-1]
-    others = nz[:-1] if nz[-1] == last1 else nz
-    if not others:
-        return False
-    mo = sum(others) / len(others)
-    return mo > 0 and last1 > 5 * mo
-
-
-def geo_proj(base, slope, decay=1.0):
-    s = max(min(slope, 0.35), -0.1)
+def geo_sum(base, slope, decay=1.0, days=30):
+    s = max(min(slope, 0.30), -0.05)
     tot = 0.0
-    for k in range(1, 31):
-        tot += base * math.exp(min(s * k, 20.0)) * (decay ** k)
-    return math.log(tot + 1)
+    for k in range(1, days + 1):
+        tot += base * math.exp(min(s * k, 12.0)) * (decay ** k)
+    return tot
 
 
 def features(g, drift):
     d = g["daily_visits"]
     n = len(d)
+    visits = g["visits"]
+    age = g["days_since_release"]
     last1 = d[-1]
     m3 = sum(d[-3:]) / len(d[-3:])
     k7 = min(7, n)
-    m7 = sum(d[-k7:]) / k7
-    mall = sum(d) / n
+    seg7 = d[-k7:]
+    m7 = sum(seg7) / k7
     h = n // 2
-    m_first = sum(d[:h]) / h if h else mall
-    m_second = sum(d[h:]) / (n - h)
-    mom = math.log((m_second + 1) / (m_first + 1))
-    slope7 = ols_slope([math.log(x + 1) for x in d[-k7:]])
-    slope_all = ols_slope([math.log(x + 1) for x in d])
+    first_half = sum(d[:h]) / h if h else m7
+    second_half = sum(d[h:]) / (n - h)
+    nz = [x for x in d if x > 0]
+    srt7 = sorted(seg7)
+    trim7 = sum(srt7[:-1]) / max(len(srt7) - 1, 1) if len(srt7) > 1 else m7
+    med5 = median(d[-5:])
     peak = max(d)
     peak_age = n - 1 - d.index(peak)
-    dd = (last1 / peak) if peak > 0 else 0.0
-    l3pk = (m3 / peak) if peak > 0 else 0.0
-    spike = peak / (sum(d) + 1)
-    seg = d[-k7:]
-    mu = sum(seg) / k7
-    sd = math.sqrt(sum((x - mu) ** 2 for x in seg) / k7)
-    cv = sd / (mu + 1)
-    fav_rate = g["favorites"] / max(g["visits"], 1)
+    total = sum(d)
+    slope_all, r2_all = ols([math.log(x + 1) for x in d])
+    slope7, r2_7 = ols([math.log(x + 1) for x in seg7])
+    slope_nz, r2_nz = ols([math.log(x) for x in nz]) if len(nz) >= 2 else (0.0, 0.0)
+    if len(nz) >= 3:
+        ly = [math.log(x) for x in nz]
+        mx = (len(ly) - 1) / 2.0
+        my = sum(ly) / len(ly)
+        resid_sd = math.sqrt(
+            sum((y - (my + slope_nz * (i - mx))) ** 2 for i, y in enumerate(ly)) / len(ly))
+    else:
+        resid_sd = 0.5
+    slope_first, _ = ols([math.log(x + 1) for x in d[:h]]) if h >= 2 else (0.0, 0.0)
+    fav_rate = g["favorites"] / max(visits, 1)
     sess = float(g["avg_session_min"])
     qual = fav_rate * sess
-    log_visits = math.log(g["visits"] + 1)
-    log_age = math.log(max(g["days_since_release"], 1))
+    log_need = math.log(max(100000 - visits, 1))
+    need_ratio = math.log((max(100000 - visits, 1) / 30.0 + 1) / (m3 + 1))
+    proj_flat = math.log(m7 * 30 + 1) - log_need
+    proj_geo = math.log(geo_sum(m3, slope_nz) + 1) - log_need
+    proj_geo7 = math.log(geo_sum(m3, slope7) + 1) - log_need
+    proj_dec = math.log(geo_sum(m3, slope_nz, 0.97) + 1) - log_need
+    proj_shrunk = math.log(geo_sum(m3, slope_nz * max(r2_nz, 0.0)) + 1) - log_need
+    proj_shrunk7 = math.log(geo_sum(m3, slope7 * max(r2_7, 0.0)) + 1) - log_need
+    # history-length shrinkage: slopes/R2 from 2-3 points are noise
+    nzn = len(nz)
+    shrink = nzn / (nzn + 3.0)
+    slope_nz_s = slope_nz * shrink
+    r2_nz_adj = r2_nz * max(nzn - 2, 0) / max(nzn, 1)
+    med_nz = median(nz) if nz else 0.0
+    proj_shrunk_s = math.log(geo_sum(m3, slope_nz_s * max(r2_nz_adj, 0.0)) + 1) - log_need
+    proj_med = math.log(geo_sum(med_nz, slope_nz_s * max(r2_nz_adj, 0.0)) + 1) - log_need
+    # denoised current level from log-linear fit on nonzero days (fitted value at last day)
+    if len(nz) >= 2:
+        ly = [math.log(x) for x in nz]
+        my = sum(ly) / len(ly)
+        fit_level = math.exp(my + slope_nz * ((len(ly) - 1) / 2.0))
+    else:
+        fit_level = m3
+    if len(seg7) >= 2:
+        ly7 = [math.log(x + 1) for x in seg7]
+        my7 = sum(ly7) / len(ly7)
+        fit_level7 = math.exp(my7 + slope7 * ((len(ly7) - 1) / 2.0)) - 1
+    else:
+        fit_level7 = m3
+    proj_fit = math.log(geo_sum(fit_level, slope_nz * max(r2_nz, 0.0)) + 1) - log_need
+    proj_fit7 = math.log(geo_sum(fit_level7, slope7 * max(r2_7, 0.0)) + 1) - log_need
+    up_frac = sum(1 for i in range(1, len(seg7)) if seg7[i] > seg7[i - 1]) / max(len(seg7) - 1, 1)
+    sd7 = math.sqrt(sum((x - m7) ** 2 for x in seg7) / k7)
+    cv7 = sd7 / (m7 + 1)
+    is_new = 1.0 if age <= 7 else 0.0
+    first_nz = math.log(nz[0] + 1) if nz else 0.0
     log_m3 = math.log(m3 + 1)
-    log_m7 = math.log(m7 + 1)
-    log_last1 = math.log(last1 + 1)
-    proj = math.log(m7 * 30 + 1)
-    headroom = math.log(max(100000 - g["visits"], 1))
-    nz = sum(1 for x in d if x > 0)
-    rec = math.log((m3 + 1) / (m7 + 1))
-    if n >= 6:
-        prev3 = sum(d[-6:-3]) / 3.0
-        accel = math.log((m3 + 1) / (prev3 + 1))
-    else:
-        accel = 0.0
-    last_share = last1 / (sum(d) + 1)
-    nzvals = [x for x in d if x > 0]
-    if len(nzvals) >= 2:
-        mo = sum(nzvals[:-1]) / len(nzvals[:-1]) if nzvals[-1] == last1 else sum(nzvals) / len(nzvals)
-        last_vs_prev = math.log((last1 + 1) / (mo + 1))
-    else:
-        last_vs_prev = 0.0
-    is_new = 1.0 if g["days_since_release"] <= 7 else 0.0
-    sum3 = math.log(sum(d[-3:]) + 1)
-    slope_nz = ols_slope([math.log(x + 1) for x in nzvals]) if len(nzvals) >= 2 else 0.0
-    seg7 = d[-k7:]
-    inc = sum(1 for i in range(1, len(seg7)) if seg7[i] > seg7[i - 1]) / max(len(seg7) - 1, 1)
-    srt = sorted(seg7)
-    trim_m7 = sum(srt[:-1]) / max(len(srt) - 1, 1) if len(srt) > 1 else m7
-    log_trim = math.log(trim_m7 + 1)
-    g7 = geo_proj(m3, slope7)
-    gnz = geo_proj(m3, slope_nz)
-    gdec = geo_proj(m3, slope7, 0.97)
     return [
-        log_m3, log_m7, log_last1, mom, slope7, slope_all, float(peak_age), dd,
-        l3pk, spike, cv, fav_rate, sess, qual, log_visits, log_age, proj,
-        headroom, float(nz), rec, accel, drift, slope7 * log_m7, mom * drift,
-        last_share, last_vs_prev, is_new, sum3, slope_nz, inc, log_trim,
-        qual * slope7, fav_rate * log_m7, is_new * log_last1,
-        g7, gnz, gdec, g7 - headroom, slope7 * slope7,
+        log_m3, math.log(m7 + 1), math.log(last1 + 1), math.log(trim7 + 1),
+        math.log(med5 + 1), math.log(peak + 1),
+        slope_all, slope7, slope_nz, r2_nz,
+        math.log((m3 + 1) / (sum(d[-6:-3]) / 3 + 1)) if n >= 6 else 0.0,
+        math.log((second_half + 1) / (first_half + 1)),
+        slope7 - slope_first, up_frac, cv7,
+        float(peak_age), (m3 / peak) if peak > 0 else 0.0,
+        peak / (total + 1), last1 / (total + 1),
+        math.log((last1 + 1) / (median(seg7) + 1)),
+        fav_rate, sess, qual,
+        math.log(visits + 1), math.log(max(age, 1)), is_new, float(len(nz)), first_nz,
+        log_need, need_ratio, proj_flat, proj_geo, proj_geo7, proj_dec,
+        drift,
+        slope_nz * qual, slope7 * log_m3, is_new * math.log(last1 + 1), is_new * slope_nz,
+        log_m3 * log_m3 / 10.0, need_ratio * need_ratio / 10.0,
+        r2_7, resid_sd, slope_nz * r2_nz, slope7 * r2_7,
+        proj_shrunk, proj_shrunk7, slope_nz * r2_nz * qual,
+        math.log(fit_level + 1), math.log(fit_level7 + 1), proj_fit, proj_fit7,
+        slope_nz_s, r2_nz_adj, slope_nz_s * r2_nz_adj,
+        math.log(med_nz + 1), peak / (med_nz + 1), med_nz / (m3 + 1),
+        proj_shrunk_s, proj_med,
     ]
 
 
@@ -165,66 +182,98 @@ def phi(z):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
-def breakout_prob(g, drift):
-    x = features(g, drift)
-    xs = [(x[i] - MU[i]) / SD[i] for i in range(len(x))]
-    pred = sum(xs[i] * W_RIDGE[i] for i in range(len(xs))) + YMEAN
-    need_log = math.log(max(100000 - g["visits"], 1))
-    p_ridge = phi((pred - need_log) / SIGMA)
-    z = sum(xs[i] * W_LOG[i] for i in range(len(xs))) + B_LOG
-    z = max(min(z, 30.0), -30.0)
-    p_log = 1.0 / (1.0 + math.exp(-z))
-    p = (1.0 - W_LOGISTIC) * p_ridge + W_LOGISTIC * p_log
-    d = g["daily_visits"]
-    peak = max(d)
-    peak_age = len(d) - 1 - d.index(peak)
-    m3 = sum(d[-3:]) / 3.0
-    if peak_age >= 3 and peak > 0 and m3 / peak < 0.6:
-        p *= 0.2  # faded spike: 0 of 656 broke out in practice
-    k7 = min(7, len(d))
-    s7 = ols_slope([math.log(v + 1) for v in d[-k7:]])
-    if s7 < -0.05:
-        p *= 0.3  # falling recent trend: 1 of 444 broke out in practice
-    if spike_flag(g):
-        p *= 0.25  # single last-day spike on a flat history
-    return p
+def bin_index(edges, x):
+    """Index of the bin containing x, matching numpy searchsorted(edges, x, 'right') - 1 clipped."""
+    lo, hi = 0, len(edges)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if edges[mid] <= x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return max(0, min(lo - 1, max(len(edges) - 2, 0)))
 
 
-def rank_snapshot(games):
+def tree_value(node, bins):
+    while node[0] == "n":
+        node = node[3] if bins[node[1]] <= node[2] else node[4]
+    return node[1]
+
+
+class Forecaster:
+    def __init__(self, weights):
+        self.gbm = weights.get("gbm")
+        self.ridge = weights.get("ridge")
+        self.alpha = weights.get("alpha", 1.0)  # weight on the GBM probability
+        self.need_idx = weights["need_idx"]
+
+    def prob(self, x):
+        need = x[self.need_idx]
+        p = None
+        if self.gbm is not None:
+            bins = [bin_index(e, v) for e, v in zip(self.gbm["edges"], x)]
+            pred = self.gbm["init"]
+            for tree in self.gbm["trees"]:
+                pred += self.gbm["lr"] * tree_value(tree, bins)
+            p = phi((pred - need) / self.gbm["sigma"])
+        if self.ridge is not None:
+            r = self.ridge
+            pred = r["ym"] + sum(
+                (x[i] - r["mu"][i]) / r["sd"][i] * r["w"][i] for i in range(len(x)))
+            p_ridge = phi((pred - need) / r["sigma"])
+            p = p_ridge if p is None else self.alpha * p + (1.0 - self.alpha) * p_ridge
+        return p if p is not None else 0.0
+
+
+def kind_T(drift):
+    if drift <= -0.115:
+        return 0
+    if drift < -0.015:
+        return 3
+    if drift <= 0.10:
+        return 6
+    return 14
+
+
+def rank_snapshot(games, model):
     drift = drift_of(games)
     cands = []
     for g in games:
         if g["visits"] >= 25000:
             continue
-        cands.append((g["id"], breakout_prob(g, drift)))
+        cands.append((g["id"], model.prob(features(g, drift))))
     cands.sort(key=lambda t: (-t[1], t[0]))
     if not cands:
         return []
-    if drift <= GATE:
-        if cands[0][1] > 0.6:
-            picks = [c for c, p in cands if p > 0.6][:10]
-            return picks if picks else [cands[0][0]]
-        return []
-    if drift > VIRAL:
-        return [c for c, _ in cands[:10]]
-    # Cap list length by week kind: quiet weeks have 2-4 breakouts, normal 4-8,
-    # and every extra wrong pick dilutes the DCG denominator.
-    cap = 4 if drift < -0.02 else 7
-    picks = [c for c, p in cands if p >= TAU][:cap]
-    if not picks and drift > -0.05:
-        picks = [cands[0][0]]
-    return picks
+    if drift <= -0.115:
+        # No-breakout week: empty list unless a candidate is overwhelmingly likely.
+        return [c for c, p in cands if p > 0.6][:10]
+    t_hat = 0.5 * kind_T(drift) + 0.5 * sum(p for _, p in cands)
+    best_k, best_s, cum = 0, -1.0, 0.0
+    for k in range(1, 11):
+        if k > len(cands):
+            break
+        cum += W[k - 1] * cands[k - 1][1]
+        den = WSUM[max(k, min(int(round(t_hat)), 10))]
+        s = cum / den if den > 0 else 0.0
+        if s > best_s:
+            best_s, best_k = s, k
+    if best_k == 0:
+        return [cands[0][0]] if drift > -0.05 else []
+    return [c for c, _ in cands[:best_k]]
 
 
 def main():
-    in_dir = os.environ.get("INPUT_DIR", "/input")
-    out_dir = os.environ.get("OUTPUT_DIR", "/output")
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or os.environ.get("INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.environ.get("OUTPUT_DIR", "/output")
+    with open(os.path.join(HERE, "weights.json"), "r", encoding="utf-8") as f:
+        model = Forecaster(json.load(f))
     os.makedirs(out_dir, exist_ok=True)
     names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
     for name in names:
         with open(os.path.join(in_dir, name), "r", encoding="utf-8-sig") as f:
             snap = json.load(f)
-        ranked = rank_snapshot(snap["games"])
+        ranked = rank_snapshot(snap["games"], model)
         out_name = name[:-3] + ".out"
         with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as f:
             f.write(json.dumps({"ranked": ranked}) + "\n")
