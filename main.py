@@ -10,11 +10,21 @@ and session length (staying-power proxies), age/newness, headroom to 100k,
 geometric 30-day projections, and the platform drift (median log growth of
 established games), which identifies the kind of week.
 
-The list length is chosen by expected DCG score, using a week-kind prior on
-the number of breakouts (from platform drift) blended with the model's
-expected breakout count. Weeks whose drift is deeply negative are treated as
-no-breakout weeks and answered with an empty list unless a candidate is
-overwhelmingly likely.
+The list length is chosen by expected DCG score. Because the score's
+denominator only grows once the list is longer than the true number of
+breakouts, the expected score is averaged over a small spread of breakout
+counts around the estimate (a week-kind prior from platform drift blended
+with the model's expected breakout count, scaled up because the model's
+probabilities under-count breakouts in aggregate) instead of trusting one
+rounded count: under-counting breakouts truncates the list early and forfeits free
+picks, while the spread keeps that uncertainty priced in. Weeks whose drift
+is deeply negative are treated as no-breakout weeks and answered with an
+empty list unless a candidate is overwhelmingly likely.
+
+Robustness: malformed game rows are sanitized or skipped rather than
+crashing the run, probabilities are NaN-guarded, a zero ridge scale cannot
+divide by zero, one bad input file cannot zero the other cases, and if
+weights.json is unreadable a small projection heuristic ranks instead.
 
 Reads /input/<id>.in, writes /output/<id>.out as {"ranked": [...]}.
 MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR (or INPUT_DIR / OUTPUT_DIR) environment
@@ -55,6 +65,41 @@ def ols(ys):
     ss_res = sum((y - (my + slope * (i - mx))) ** 2 for i, y in enumerate(ys))
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
     return slope, r2
+
+
+def _num(v, default=0.0):
+    """Finite number or the default; booleans are not numbers here."""
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, (int, float)) and math.isfinite(v):
+        return v
+    return default
+
+
+def sanitize_game(g):
+    """A game row with every field the model reads, or None to skip the row.
+
+    Well-formed rows pass through unchanged; malformed fields fall back to
+    safe defaults so one bad row cannot crash the whole snapshot.
+    """
+    if not isinstance(g, dict):
+        return None
+    gid = g.get("id")
+    if gid is None:
+        return None
+    daily = g.get("daily_visits")
+    if not isinstance(daily, list) or not daily:
+        daily = [0]
+    else:
+        daily = [max(_num(x, 0), 0) for x in daily]
+    return {
+        "id": str(gid),
+        "visits": max(_num(g.get("visits"), 0), 0),
+        "favorites": max(_num(g.get("favorites"), 0), 0),
+        "avg_session_min": max(_num(g.get("avg_session_min"), 0.0), 0.0),
+        "days_since_release": max(_num(g.get("days_since_release"), 1), 1),
+        "daily_visits": daily,
+    }
 
 
 def drift_of(games):
@@ -182,6 +227,13 @@ def phi(z):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
 
+def _safe_p(p):
+    """A probability in [0, 1]; NaN or infinity from bad arithmetic reads as 0."""
+    if p is None or not math.isfinite(p):
+        return 0.0
+    return min(max(p, 0.0), 1.0)
+
+
 def bin_index(edges, x):
     """Index of the bin containing x, matching numpy searchsorted(edges, x, 'right') - 1 clipped."""
     lo, hi = 0, len(edges)
@@ -219,10 +271,21 @@ class Forecaster:
         if self.ridge is not None:
             r = self.ridge
             pred = r["ym"] + sum(
-                (x[i] - r["mu"][i]) / r["sd"][i] * r["w"][i] for i in range(len(x)))
+                (x[i] - r["mu"][i]) / (r["sd"][i] or 1.0) * r["w"][i]
+                for i in range(len(x)))
             p_ridge = phi((pred - need) / r["sigma"])
             p = p_ridge if p is None else self.alpha * p + (1.0 - self.alpha) * p_ridge
-        return p if p is not None else 0.0
+        return _safe_p(p)
+
+
+def fallback_prob(g):
+    """Breakout odds from a plain geometric projection; used only if weights fail to load."""
+    d = g["daily_visits"]
+    m3 = sum(d[-3:]) / len(d[-3:])
+    slope7, _ = ols([math.log(x + 1) for x in d[-7:]])
+    need = math.log(max(100000 - g["visits"], 1))
+    proj = math.log(geo_sum(m3, slope7) + 1) - need
+    return _safe_p(phi(proj / 1.5))
 
 
 def kind_T(drift):
@@ -235,27 +298,53 @@ def kind_T(drift):
     return 14
 
 
+def expected_score(cum, k, t_hat):
+    """Expected DCG score of a k-pick list, averaged over breakout counts near t_hat.
+
+    The denominator grows only once k passes the true breakout count, so a
+    single rounded estimate either truncates the list early (under-count) or
+    pads it with picks that cost points (over-count). Averaging over a
+    triangular spread of counts prices that uncertainty in.
+    """
+    tot, wsum = 0.0, 0.0
+    base = int(round(t_hat))
+    for dt, w in ((-2, 1.0), (-1, 2.0), (0, 3.0), (1, 2.0), (2, 1.0)):
+        t = min(max(base + dt, 0), 10)
+        den = WSUM[max(k, t)]
+        tot += w * (cum / den if den > 0 else 0.0)
+        wsum += w
+    return tot / wsum if wsum else 0.0
+
+
 def rank_snapshot(games, model):
-    drift = drift_of(games)
+    clean = [s for s in (sanitize_game(g) for g in games) if s is not None]
+    drift = drift_of(clean)
     cands = []
-    for g in games:
+    for g in clean:
         if g["visits"] >= 25000:
             continue
-        cands.append((g["id"], model.prob(features(g, drift))))
+        if model is not None:
+            p = model.prob(features(g, drift))
+        else:
+            p = fallback_prob(g)
+        cands.append((g["id"], p))
     cands.sort(key=lambda t: (-t[1], t[0]))
     if not cands:
         return []
     if drift <= -0.115:
         # No-breakout week: empty list unless a candidate is overwhelmingly likely.
         return [c for c, p in cands if p > 0.6][:10]
-    t_hat = 0.5 * kind_T(drift) + 0.5 * sum(p for _, p in cands)
+    # The model's probabilities under-count breakouts in aggregate (on every
+    # practice week the summed probability fell short of the true breakout
+    # count), so the expected count is scaled up before blending with the
+    # week-kind prior; 1.75 sits mid-plateau of the values that help.
+    t_hat = 0.5 * kind_T(drift) + 0.5 * 1.75 * sum(p for _, p in cands)
     best_k, best_s, cum = 0, -1.0, 0.0
     for k in range(1, 11):
         if k > len(cands):
             break
         cum += W[k - 1] * cands[k - 1][1]
-        den = WSUM[max(k, min(int(round(t_hat)), 10))]
-        s = cum / den if den > 0 else 0.0
+        s = expected_score(cum, k, t_hat)
         if s > best_s:
             best_s, best_k = s, k
     if best_k == 0:
@@ -263,17 +352,28 @@ def rank_snapshot(games, model):
     return [c for c, _ in cands[:best_k]]
 
 
+def load_model():
+    try:
+        with open(os.path.join(HERE, "weights.json"), "r", encoding="utf-8") as f:
+            return Forecaster(json.load(f))
+    except Exception:
+        return None  # rank_snapshot falls back to the projection heuristic
+
+
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or os.environ.get("INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.environ.get("OUTPUT_DIR", "/output")
-    with open(os.path.join(HERE, "weights.json"), "r", encoding="utf-8") as f:
-        model = Forecaster(json.load(f))
+    model = load_model()
     os.makedirs(out_dir, exist_ok=True)
     names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
     for name in names:
-        with open(os.path.join(in_dir, name), "r", encoding="utf-8-sig") as f:
-            snap = json.load(f)
-        ranked = rank_snapshot(snap["games"], model)
+        try:
+            with open(os.path.join(in_dir, name), "r", encoding="utf-8-sig") as f:
+                snap = json.load(f)
+            games = snap.get("games") if isinstance(snap, dict) else None
+            ranked = rank_snapshot(games if isinstance(games, list) else [], model)
+        except Exception:
+            ranked = []  # one bad case must not zero the rest
         out_name = name[:-3] + ".out"
         with open(os.path.join(out_dir, out_name), "w", encoding="utf-8") as f:
             f.write(json.dumps({"ranked": ranked}) + "\n")
